@@ -64,10 +64,10 @@ public class InExpressionEvaluator {
         (v1, v2) -> Long.compare(((Number) v1).longValue(), ((Number) v2).longValue()));
     map.put(
         FloatType.class,
-        (v1, v2) -> Float.compare(((Number) v1).floatValue(), ((Number) v2).floatValue()));
+        (v1, v2) -> compareFloats(((Number) v1).floatValue(), ((Number) v2).floatValue()));
     map.put(
         DoubleType.class,
-        (v1, v2) -> Double.compare(((Number) v1).doubleValue(), ((Number) v2).doubleValue()));
+        (v1, v2) -> compareDoubles(((Number) v1).doubleValue(), ((Number) v2).doubleValue()));
     map.put(
         DecimalType.class,
         (v1, v2) -> BIGDECIMAL_COMPARATOR.compare((BigDecimal) v1, (BigDecimal) v2));

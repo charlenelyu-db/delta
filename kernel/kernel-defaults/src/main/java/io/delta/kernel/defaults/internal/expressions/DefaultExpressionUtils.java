@@ -60,6 +60,23 @@ class DefaultExpressionUtils {
   private DefaultExpressionUtils() {}
 
   /**
+   * Compares floats with Spark SQL ordering, as in Spark's {@code SQLOrderingUtil.compareFloats}.
+   * {@link Float#compare} alone orders -0.0 below 0.0, but SQL treats them as equal. NaN still
+   * equals NaN and is greater than all other values.
+   */
+  static int compareFloats(float x, float y) {
+    return x == y ? 0 : Float.compare(x, y);
+  }
+
+  /**
+   * Compares doubles with Spark SQL ordering, as in Spark's {@code SQLOrderingUtil.compareDoubles}.
+   * See {@link #compareFloats}.
+   */
+  static int compareDoubles(double x, double y) {
+    return x == y ? 0 : Double.compare(x, y);
+  }
+
+  /**
    * Utility method that calculates the nullability result from given two vectors. Result is null if
    * at least one side is a null.
    */
@@ -148,11 +165,11 @@ class DefaultExpressionUtils {
     } else if (dataType instanceof FloatType) {
       vectorValueComparator =
           rowId ->
-              booleanComparator.test(Float.compare(left.getFloat(rowId), right.getFloat(rowId)));
+              booleanComparator.test(compareFloats(left.getFloat(rowId), right.getFloat(rowId)));
     } else if (dataType instanceof DoubleType) {
       vectorValueComparator =
           rowId ->
-              booleanComparator.test(Double.compare(left.getDouble(rowId), right.getDouble(rowId)));
+              booleanComparator.test(compareDoubles(left.getDouble(rowId), right.getDouble(rowId)));
     } else if (dataType instanceof DecimalType) {
       vectorValueComparator =
           rowId ->

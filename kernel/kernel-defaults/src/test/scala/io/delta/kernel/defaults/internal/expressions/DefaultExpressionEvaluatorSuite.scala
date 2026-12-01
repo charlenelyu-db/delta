@@ -1400,6 +1400,75 @@ class DefaultExpressionEvaluatorSuite extends AnyFunSuite with ExpressionSuiteBa
     }
   }
 
+  test("evaluate expression: comparators on float/double follow Spark SQL ordering") {
+    // Spark SQL ordering: -0.0 = 0.0, NaN = NaN, and NaN is greater than every other value.
+    // Each case is (left, right, sign of the expected comparison of left to right).
+    val cases = Seq(
+      (ofFloat(-0.0f), ofFloat(0.0f), 0),
+      (ofFloat(0.0f), ofFloat(-0.0f), 0),
+      (ofFloat(-0.0f), ofFloat(-0.0f), 0),
+      (ofFloat(-0.0f), ofFloat(1.0f), -1),
+      (ofFloat(-1.0f), ofFloat(-0.0f), -1),
+      (ofFloat(Float.NaN), ofFloat(Float.NaN), 0),
+      (ofFloat(Float.NaN), ofFloat(Float.PositiveInfinity), 1),
+      (ofFloat(Float.NegativeInfinity), ofFloat(Float.NaN), -1),
+      (ofFloat(Float.NaN), ofFloat(-0.0f), 1),
+      (ofFloat(0.0f), ofFloat(Float.NaN), -1),
+      (ofDouble(-0.0), ofDouble(0.0), 0),
+      (ofDouble(0.0), ofDouble(-0.0), 0),
+      (ofDouble(-0.0), ofDouble(-0.0), 0),
+      (ofDouble(-0.0), ofDouble(1.0), -1),
+      (ofDouble(-1.0), ofDouble(-0.0), -1),
+      (ofDouble(Double.NaN), ofDouble(Double.NaN), 0),
+      (ofDouble(Double.NaN), ofDouble(Double.PositiveInfinity), 1),
+      (ofDouble(Double.NegativeInfinity), ofDouble(Double.NaN), -1),
+      (ofDouble(Double.NaN), ofDouble(-0.0), 1),
+      (ofDouble(0.0), ofDouble(Double.NaN), -1),
+      // float is implicitly cast to double
+      (ofFloat(-0.0f), ofDouble(0.0), 0),
+      (ofDouble(0.0), ofFloat(-0.0f), 0),
+      (ofFloat(Float.NaN), ofDouble(Double.NaN), 0))
+
+    val comparatorToExpResult = Map[String, Int => Boolean](
+      "<" -> (_ < 0),
+      "<=" -> (_ <= 0),
+      ">" -> (_ > 0),
+      ">=" -> (_ >= 0),
+      "=" -> (_ == 0),
+      "IS NOT DISTINCT FROM" -> (_ == 0))
+
+    cases.foreach { case (left, right, sign) =>
+      comparatorToExpResult.foreach { case (comparator, expResult) =>
+        testComparator(comparator, left, right, expResult(sign))
+      }
+    }
+  }
+
+  test("evaluate expression: in expression on float/double follows Spark SQL ordering") {
+    val floatCol = floatVector(Seq[FloatJ](-0.0f, 0.0f, Float.NaN, 1.0f, null))
+    val floatSchema = new StructType().add("floatCol", FloatType.FLOAT)
+    val floatInput = new DefaultColumnarBatch(floatCol.getSize, floatSchema, Array(floatCol))
+
+    val doubleCol = doubleVector(Seq[DoubleJ](-0.0, 0.0, Double.NaN, 1.0, null))
+    val doubleSchema = new StructType().add("doubleCol", DoubleType.DOUBLE)
+    val doubleInput = new DefaultColumnarBatch(doubleCol.getSize, doubleSchema, Array(doubleCol))
+
+    val zeroMatches = Seq[BooleanJ](true, true, false, false, null)
+    val nanMatches = Seq[BooleanJ](false, false, true, false, null)
+    Seq(
+      (floatInput, in(new Column("floatCol"), ofFloat(0.0f)), zeroMatches),
+      (floatInput, in(new Column("floatCol"), ofFloat(-0.0f)), zeroMatches),
+      (floatInput, in(new Column("floatCol"), ofFloat(Float.NaN)), nanMatches),
+      (doubleInput, in(new Column("doubleCol"), ofDouble(0.0)), zeroMatches),
+      (doubleInput, in(new Column("doubleCol"), ofDouble(-0.0)), zeroMatches),
+      (doubleInput, in(new Column("doubleCol"), ofDouble(Double.NaN)), nanMatches)).foreach {
+      case (input, inExpr, expected) =>
+        checkBooleanVectors(
+          new DefaultExpressionEvaluator(input.getSchema, inExpr, BooleanType.BOOLEAN).eval(input),
+          booleanVector(expected))
+    }
+  }
+
   test("check Predicate with collation comparing invalid types") {
     Seq(
       // predicateName
