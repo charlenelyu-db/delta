@@ -54,7 +54,7 @@ public class ParquetFilterUtils {
       MessageType parquetFileSchema, Predicate kernelPredicate) {
     // Construct a map of field names to field metadata objects
     Map<Column, ParquetField> parquetFieldMap = extractParquetFields(parquetFileSchema);
-    return convertToParquetFilter(parquetFieldMap, kernelPredicate);
+    return convertToParquetFilter(parquetFieldMap, kernelPredicate, false /* negated */);
   }
 
   private static class ParquetField {
@@ -134,8 +134,20 @@ public class ParquetFilterUtils {
     }
   }
 
+  /**
+   * Convert the given Kernel predicate into a `parquet-mr` predicate.
+   *
+   * <p>The conversion is polarity-aware: {@code negated} means a filter for the negation of {@code
+   * deltaPredicate} is requested (the NOT is pushed down to the leaves, De Morgan style). The
+   * returned filter is always sound (it never drops a row group that may contain matching rows),
+   * but it is only exact if every leaf converted; unconvertible leaves are dropped where sound.
+   *
+   * @param parquetFieldMap mapping of column to Parquet field metadata
+   * @param deltaPredicate Kernel predicate to convert
+   * @param negated whether a filter for {@code NOT deltaPredicate} is requested
+   */
   private static Optional<FilterPredicate> convertToParquetFilter(
-      Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate) {
+      Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate, boolean negated) {
     String name = deltaPredicate.getName().toLowerCase(Locale.ROOT);
     switch (name) {
       case "=":
@@ -143,17 +155,21 @@ public class ParquetFilterUtils {
       case "<=":
       case ">":
       case ">=":
-        return convertComparatorToParquetFilter(parquetFieldMap, deltaPredicate);
+        return notIfNegated(
+            convertComparatorToParquetFilter(parquetFieldMap, deltaPredicate), negated);
       case "not":
-        return convertNotToParquetFilter(parquetFieldMap, deltaPredicate);
+        return convertToParquetFilter(
+            parquetFieldMap, (Predicate) getUnaryChild(deltaPredicate), !negated);
       case "and":
-        return convertAndToParquetFilter(parquetFieldMap, deltaPredicate);
       case "or":
-        return convertOrToParquetFilter(parquetFieldMap, deltaPredicate);
+        return convertAndOrToParquetFilter(parquetFieldMap, deltaPredicate, name, negated);
       case "is_null":
-        return convertIsNullIsNotNull(parquetFieldMap, deltaPredicate, false /* isNotNull */);
+        return notIfNegated(
+            convertIsNullIsNotNull(parquetFieldMap, deltaPredicate, false /* isNotNull */),
+            negated);
       case "is_not_null":
-        return convertIsNullIsNotNull(parquetFieldMap, deltaPredicate, true /* isNotNull */);
+        return notIfNegated(
+            convertIsNullIsNotNull(parquetFieldMap, deltaPredicate, true /* isNotNull */), negated);
       default:
         return visitUnsupported(deltaPredicate, name + " is not a supported predicate.");
     }
@@ -291,41 +307,49 @@ public class ParquetFilterUtils {
             "Unsupported column type (%s) with comparator (%s): ", parquetType, comparator));
   }
 
-  private static Optional<FilterPredicate> convertNotToParquetFilter(
-      Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate) {
-    Optional<FilterPredicate> childFilter =
-        convertToParquetFilter(parquetFieldMap, (Predicate) getUnaryChild(deltaPredicate));
-
-    return childFilter.map(FilterApi::not);
+  /**
+   * Wrap a converted leaf predicate in {@code not} when a filter for its negation was requested.
+   * The inverted comparison itself is not rewritten (e.g. {@code NOT(col < v)} is kept as {@code
+   * not(lt(col, v))} instead of becoming {@code col >= v}) so that `parquet-mr`'s inverse rewriter
+   * handles it; rewriting it here would have to deal with NaN-ordering issues.
+   */
+  private static Optional<FilterPredicate> notIfNegated(
+      Optional<FilterPredicate> leafFilter, boolean negated) {
+    if (!negated || !leafFilter.isPresent()) {
+      return leafFilter;
+    }
+    return Optional.of(FilterApi.not(leafFilter.get()));
   }
 
-  private static Optional<FilterPredicate> convertOrToParquetFilter(
-      Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate) {
+  private static Optional<FilterPredicate> convertAndOrToParquetFilter(
+      Map<Column, ParquetField> parquetFieldMap,
+      Predicate deltaPredicate,
+      String name,
+      boolean negated) {
+    boolean isAnd = "and".equals(name);
+    // The NOT is pushed down to the leaves, so under negation an AND combines the negated
+    // children with OR and an OR combines the negated children with AND.
+    boolean combineWithAnd = isAnd != negated;
+    // A single surviving child can only be used on its own when the children act as conjuncts
+    // of the pushed-down filter (the AND combination): dropping a conjunct only loses pruning.
+    // For the OR combination (positive OR, negated AND) all children must convert or nothing
+    // is pushed down, otherwise row groups with matching rows would be dropped.
+
     Optional<FilterPredicate> leftFilter =
-        convertToParquetFilter(parquetFieldMap, asPredicate(getLeft(deltaPredicate)));
+        convertToParquetFilter(parquetFieldMap, asPredicate(getLeft(deltaPredicate)), negated);
     Optional<FilterPredicate> rightFilter =
-        convertToParquetFilter(parquetFieldMap, asPredicate(getRight(deltaPredicate)));
+        convertToParquetFilter(parquetFieldMap, asPredicate(getRight(deltaPredicate)), negated);
 
     if (leftFilter.isPresent() && rightFilter.isPresent()) {
-      return Optional.of(FilterApi.or(leftFilter.get(), rightFilter.get()));
+      return Optional.of(
+          combineWithAnd
+              ? FilterApi.and(leftFilter.get(), rightFilter.get())
+              : FilterApi.or(leftFilter.get(), rightFilter.get()));
+    }
+    if (combineWithAnd) {
+      return leftFilter.isPresent() ? leftFilter : rightFilter;
     }
     return Optional.empty();
-  }
-
-  private static Optional<FilterPredicate> convertAndToParquetFilter(
-      Map<Column, ParquetField> parquetFieldMap, Predicate deltaPredicate) {
-    Optional<FilterPredicate> leftFilter =
-        convertToParquetFilter(parquetFieldMap, asPredicate(getLeft(deltaPredicate)));
-    Optional<FilterPredicate> rightFilter =
-        convertToParquetFilter(parquetFieldMap, asPredicate(getRight(deltaPredicate)));
-
-    if (leftFilter.isPresent() && rightFilter.isPresent()) {
-      return Optional.of(FilterApi.and(leftFilter.get(), rightFilter.get()));
-    }
-    if (leftFilter.isPresent()) {
-      return leftFilter;
-    }
-    return rightFilter;
   }
 
   private static Optional<FilterPredicate> convertIsNullIsNotNull(

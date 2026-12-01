@@ -1787,6 +1787,74 @@ class ScanSuite extends AnyFunSuite with TestUtils
     }
   }
 
+  test("partition pruning - NOT over partially convertible AND on partition columns") {
+    withTempDir { tempDir =>
+      val tablePath = tempDir.getCanonicalPath
+
+      withSQLConf("parquet.block.size" -> "1") {
+        spark.sql(
+          s"CREATE TABLE delta.`$tablePath` (c1 STRING, c2 STRING, c3 STRING) " +
+            "USING DELTA PARTITIONED BY (c1, c2) " +
+            "TBLPROPERTIES ('delta.checkpointPolicy'='v2')")
+
+        // Append 300 files, all with the partition values c1 = 'a' and c2 = 'b'.
+        spark.range(0, 300)
+          .select(
+            org.apache.spark.sql.functions.lit("a").as("c1"),
+            org.apache.spark.sql.functions.lit("b").as("c2"),
+            org.apache.spark.sql.functions.col("id").cast("string").as("c3"))
+          .repartition(300)
+          .write
+          .format("delta")
+          .mode("append")
+          .save(tablePath)
+
+        // Create a v2 checkpoint so that the partition predicates are pushed down onto
+        // `add.partitionValues_parsed` while reading the checkpoint sidecar files. The sidecar
+        // file is written with tiny Parquet row groups, so each of its row groups contains only
+        // AddFile rows, all with `c1 = 'a'`.
+        DeltaLog.forTable(spark, tablePath).checkpoint()
+      }
+
+      def scanFileCount(filter: Predicate): Int =
+        collectScanFileRows(
+          latestSnapshot(tablePath).getScanBuilder().withFilter(filter).build()).length
+
+      // sanity: all files are in the scan without a filter
+      assert(collectScanFileRows(latestSnapshot(tablePath).getScanBuilder().build()).length == 300)
+
+      // `STARTS_WITH` is not convertible to a Parquet filter, so the negated AND cannot be
+      // converted at all. Pushing down `not(c1 = 'a')` instead would drop all the checkpoint
+      // sidecar row groups (every AddFile row has c1 = 'a') and the scan would miss all the
+      // files even though the predicate is true for them (STARTS_WITH(c2, 'z') is false for
+      // c2 = 'b').
+      val notOverPartialAnd = not(and(
+        eq(col("c1"), ofString("a")),
+        new Predicate("STARTS_WITH", col("c2"), ofString("z"))))
+      assert(
+        scanFileCount(notOverPartialAnd) == 300,
+        s"Expected 300 scan files for $notOverPartialAnd")
+
+      // The fully convertible negated AND is pushed down as `or(not(c1 = 'a'), not(c2 = 'b'))`
+      // and correctly prunes all AddFiles (the predicate is false for them).
+      val notOverAnd = not(and(
+        eq(col("c1"), ofString("a")),
+        eq(col("c2"), ofString("b"))))
+      assert(scanFileCount(notOverAnd) == 0, s"Expected no scan file for $notOverAnd")
+
+      // The negated OR drops the unconvertible AND child and keeps `not(c1 = 'z')`, which does
+      // not prune any AddFile (the predicate is true for them).
+      val notOverOrWithUnconvertibleChild = not(or(
+        and(
+          eq(col("c1"), ofString("a")),
+          new Predicate("STARTS_WITH", col("c2"), ofString("z"))),
+        eq(col("c1"), ofString("z"))))
+      assert(
+        scanFileCount(notOverOrWithUnconvertibleChild) == 300,
+        s"Expected 300 scan files for $notOverOrWithUnconvertibleChild")
+    }
+  }
+
   test("partition pruning - predicates with non default collation on partition column") {
     Seq(true, false).foreach { createCheckpoint =>
       Seq(

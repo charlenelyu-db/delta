@@ -190,6 +190,18 @@ class ParquetReaderPredicatePushdownSuite extends AnyFunSuite
       "Predicate should not be converted to Parquet filter")
   }
 
+  private def assertConvertedFilter(
+      predicate: Predicate,
+      expFilterString: String,
+      tablePath: String = testParquetTable): Unit = {
+    val parquetFileSchema =
+      parquetFiles(tablePath).map(_.getPath).map(footer(_)).head.getFileMetaData.getSchema
+
+    val converted = ParquetFilterUtils.toParquetFilter(parquetFileSchema, predicate)
+    assert(converted.isPresent, s"Predicate should be converted to Parquet filter: $predicate")
+    assert(converted.get.toString === expFilterString, s"predicate: $predicate")
+  }
+
   //////////////////////////////////////////////////////////////////////////////////
   // End-2-end tests
   //////////////////////////////////////////////////////////////////////////////////
@@ -445,5 +457,92 @@ class ParquetReaderPredicatePushdownSuite extends AnyFunSuite
     val expOutputRowCount = expRowGroups.length * 100 // 100 rows per row group
     assert(actualData.size === expOutputRowCount, s"predicate: $notPredicate")
     checkAnswer(actualData, generateExpData(expRowGroups))
+  }
+
+  //////////////////////////////////////////////////////////////////////////////////
+  // NOT over partially convertible AND/OR tests
+  //////////////////////////////////////////////////////////////////////////////////
+
+  test("NOT over AND with an unconvertible child is not pushed down") {
+    // `intCol = 1.0` (a double literal on an INT32 column) is not convertible, so neither is
+    // the negated AND: converting to `not(eq(intCol, 20))` would drop row groups that contain
+    // rows matching the full predicate.
+    val predicate = not(and(
+      eq(col("intCol"), ofInt(20)),
+      eq(col("intCol"), ofDouble(1.0))))
+    assertConvertedFilterIsEmpty(predicate, testParquetTable)
+  }
+
+  test("NOT over AND with two convertible children converts to or of the negated children") {
+    val predicate = not(and(
+      eq(col("intCol"), ofInt(20)),
+      eq(col("longCol"), ofLong(1600))))
+    assertConvertedFilter(predicate, "or(not(eq(intCol, 20)), not(eq(longCol, 1600)))")
+  }
+
+  test("NOT over OR with an unconvertible AND child keeps the negation of the other child") {
+    // The negated AND child `(intCol = 20 AND intCol = 1.0)` is unconvertible and may be
+    // dropped: the children of a negated OR act as conjuncts of the pushed-down filter, so
+    // only `not(eq(longCol, 1600))` is pushed down.
+    val predicate = not(or(
+      and(
+        eq(col("intCol"), ofInt(20)),
+        eq(col("intCol"), ofDouble(1.0))),
+      eq(col("longCol"), ofLong(1600))))
+    assertConvertedFilter(predicate, "not(eq(longCol, 1600))")
+  }
+
+  test("double NOT over partially convertible AND drops the unconvertible child") {
+    // The NOTs are pushed down to the leaves, so the partially converted AND is never wrapped
+    // in a `not`: `NOT(NOT(intCol = 20 AND intCol = 1.0))` is just `eq(intCol, 20)`.
+    val predicate = not(not(and(
+      eq(col("intCol"), ofInt(20)),
+      eq(col("intCol"), ofDouble(1.0)))))
+    assertConvertedFilter(predicate, "eq(intCol, 20)")
+  }
+
+  test("NOT over OR with two convertible children converts to and of the negated children") {
+    val predicate = not(or(
+      eq(col("intCol"), ofInt(20)),
+      eq(col("longCol"), ofLong(1600))))
+    assertConvertedFilter(predicate, "and(not(eq(intCol, 20)), not(eq(longCol, 1600)))")
+  }
+
+  private def generateExpRows(rows: Seq[Row], schema: sparktypes.StructType): Seq[TestRow] = {
+    spark.createDataFrame(spark.sparkContext.parallelize(rows), schema).collect().map(TestRow(_))
+  }
+
+  test("NOT over partially convertible AND doesn't drop matching row groups") {
+    // Table with 3 row groups of 100 rows each, where `intCol` is constant within each row
+    // group, so an (unsound) `not(eq(intCol, <v>))` filter would drop the entire row group
+    // that has value <v>.
+    val tablePath = Files.createTempDirectory("tempDir").toString
+    val schema = sparktypes.StructType(Array(
+      sparktypes.StructField("intCol", sparktypes.IntegerType),
+      sparktypes.StructField("rowId", sparktypes.IntegerType)))
+    val rows = Seq.range(0, 300).map(rowId => Row.fromSeq(Seq(rowId / 100, rowId)))
+
+    val df = spark.createDataFrame(spark.sparkContext.parallelize(rows), schema)
+    withSQLConf("parquet.block.size" -> 1.toString) {
+      df.repartition(1)
+        .orderBy("rowId")
+        .write
+        .format("delta")
+        .save(tablePath)
+    }
+
+    val readSchema = new StructType()
+      .add("intCol", IntegerType.INTEGER)
+      .add("rowId", IntegerType.INTEGER)
+
+    // `intCol = 1.0` (double literal on an INT32 column) is not convertible, so
+    // `NOT(intCol = 1 AND intCol = 1.0)` cannot be converted to a Parquet filter at all.
+    // No row should be dropped: all 300 rows must be returned.
+    val predicate = not(and(
+      eq(col("intCol"), ofInt(1)),
+      eq(col("intCol"), ofDouble(1.0))))
+    val actData = readParquetFilesUsingKernel(tablePath, readSchema, Optional.of(predicate))
+    assert(actData.size === 300, s"predicate: $predicate")
+    checkAnswer(actData, generateExpRows(rows, schema))
   }
 }
