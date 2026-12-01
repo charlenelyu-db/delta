@@ -15,9 +15,10 @@
  */
 package io.delta.kernel.internal.skipping
 
-import scala.collection.JavaConverters.setAsJavaSetConverter
+import scala.collection.JavaConverters.{seqAsJavaListConverter, setAsJavaSetConverter}
 
-import io.delta.kernel.types.{ArrayType, BinaryType, BooleanType, ByteType, CollationIdentifier, DateType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, ShortType, StringType, StructType, TimestampNTZType, TimestampType}
+import io.delta.kernel.expressions.{Column, Literal}
+import io.delta.kernel.types.{ArrayType, BinaryType, BooleanType, ByteType, CollationIdentifier, DateType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, ShortType, StringType, StructField, StructType, TimestampNTZType, TimestampType, TypeChange}
 
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -424,5 +425,83 @@ class StatsSchemaHelperSuite extends AnyFunSuite {
 
     val statsSchema = StatsSchemaHelper.getStatsSchema(dataSchema, collations.asJava)
     assert(statsSchema == expectedStatsSchema)
+  }
+
+  test("comparison literals for columns widened from float to double") {
+    def widened(name: String): StructField =
+      new StructField(name, DoubleType.DOUBLE, true)
+        .withTypeChanges(Seq(new TypeChange(FloatType.FLOAT, DoubleType.DOUBLE)).asJava)
+    val schema = new StructType()
+      .add(widened("x"))
+      .add("s", new StructType().add(widened("y")))
+      .add("d", DoubleType.DOUBLE)
+      .add(
+        new StructField("l", LongType.LONG, true)
+          .withTypeChanges(Seq(new TypeChange(IntegerType.INTEGER, LongType.LONG)).asJava))
+    val helper = new StatsSchemaHelper(schema)
+
+    // Columns without a float -> double change compare against the literal as is.
+    Seq(new Column("d"), new Column("l")).foreach { column =>
+      val literal = Literal.ofDouble(1.1)
+      assert(helper.getLiteralForMinComparison(column, literal) eq literal)
+      assert(helper.getLiteralForMaxComparison(column, literal) eq literal)
+    }
+    val nullLiteral = Literal.ofNull(DoubleType.DOUBLE)
+    assert(helper.getLiteralForMinComparison(new Column("x"), nullLiteral) eq nullLiteral)
+    assert(helper.getLiteralForMaxComparison(new Column("x"), nullLiteral) eq nullLiteral)
+
+    def minLiteral(column: Column, value: Double): Double =
+      helper.getLiteralForMinComparison(column, Literal.ofDouble(value))
+        .getValue.asInstanceOf[Double]
+    def maxLiteral(column: Column, value: Double): Double =
+      helper.getLiteralForMaxComparison(column, Literal.ofDouble(value))
+        .getValue.asInstanceOf[Double]
+
+    val floats = Seq(
+      0f,
+      -0f,
+      1.1f,
+      -1.1f,
+      3.4f,
+      0.1f,
+      1e-40f,
+      Float.MinPositiveValue,
+      Float.MaxValue,
+      -Float.MaxValue,
+      16777217f,
+      Float.PositiveInfinity,
+      Float.NegativeInfinity) ++ (1 to 200).flatMap { i =>
+      // Spread over all finite positive floats; bits from 0x7f800000 on are Infinity and NaN.
+      val f = java.lang.Float.intBitsToFloat(i * 10000000)
+      Seq(f, -f)
+    }
+    for {
+      column <- Seq(new Column("x"), new Column(Array("s", "y")))
+      f <- floats
+      // The bound as read from stats written while the column was FLOAT.
+      oldBound = java.lang.Double.parseDouble(java.lang.Float.toString(f))
+      literal <- Seq(
+        f.toDouble,
+        oldBound,
+        Math.nextUp(f).toDouble,
+        Math.nextDown(f).toDouble,
+        Math.nextUp(f.toDouble),
+        Math.nextDown(f.toDouble),
+        1.1,
+        1e300,
+        -1e300)
+      bound <- Seq(oldBound, f.toDouble)
+    } {
+      // A file holding f may satisfy `x <= literal` / `x >= literal`, so it must be kept.
+      if (f <= literal) {
+        assert(bound <= minLiteral(column, literal), s"f=$f literal=$literal bound=$bound")
+      }
+      if (f >= literal) {
+        assert(bound >= maxLiteral(column, literal), s"f=$f literal=$literal bound=$bound")
+      }
+    }
+    // Bounds more than a float ULP away from the literal still skip the file.
+    assert(maxLiteral(new Column("x"), 1.1) > 1.0999)
+    assert(minLiteral(new Column("x"), 1.1) < 1.1001)
   }
 }

@@ -157,6 +157,8 @@ public class StatsSchemaHelper {
   private final Map<Column, Column> logicalToPhysicalColumn;
   /* Map of all leaf logical columns to their data type */
   private final Map<Column, DataType> logicalToDataType;
+  /* Leaf logical columns whose type was widened from float to double */
+  private final Set<Column> columnsWidenedFromFloat;
 
   public StatsSchemaHelper(StructType dataSchema) {
     this.dataSchema = dataSchema;
@@ -174,6 +176,7 @@ public class StatsSchemaHelper {
                 Collectors.toMap(
                     Map.Entry::getKey, e -> e.getValue()._2 // map to just the data type
                     ));
+    this.columnsWidenedFromFloat = getColumnsWidenedFromFloat(dataSchema);
   }
 
   /**
@@ -231,6 +234,24 @@ public class StatsSchemaHelper {
   }
 
   /**
+   * Returns the literal to compare against the MIN stat of {@code column} instead of {@code
+   * literal}, so that {@code MIN < result} or {@code MIN <= result} holds for any file that may
+   * contain a value less than or equal to {@code literal}.
+   */
+  public Literal getLiteralForMinComparison(Column column, Literal literal) {
+    return widenLiteralForFloatStats(column, literal, /* roundUp= */ true);
+  }
+
+  /**
+   * Returns the literal to compare against the MAX stat of {@code column} instead of {@code
+   * literal}, so that {@code MAX > result} or {@code MAX >= result} holds for any file that may
+   * contain a value greater than or equal to {@code literal}.
+   */
+  public Literal getLiteralForMaxComparison(Column column, Literal literal) {
+    return widenLiteralForFloatStats(column, literal, /* roundUp= */ false);
+  }
+
+  /**
    * Given a logical column in the data schema provided when creating {@code this}, return the
    * corresponding NULL_COUNT column in the statistic schema that stores the null count values for
    * the provided logical column.
@@ -284,6 +305,55 @@ public class StatsSchemaHelper {
           add("timestamp_ntz");
         }
       };
+
+  /**
+   * Stats written while a column was FLOAT hold the float's shortest decimal string, e.g. "1.1" for
+   * 1.1f. Parsed with the widened DOUBLE type that is 1.1, while the data now reads as
+   * 1.100000023841858, so comparing such a bound with {@code literal} as is can wrongly skip the
+   * file. Any decimal string that reads back as float f parses to a double strictly between f's
+   * float neighbours, so comparing against the float one step beyond the floats enclosing the
+   * literal is safe for old bounds, and only loosens the exact bounds of newer files.
+   */
+  private Literal widenLiteralForFloatStats(Column column, Literal literal, boolean roundUp) {
+    DataType literalType = literal.getDataType();
+    boolean castsImplicitlyToDouble =
+        literalType instanceof ByteType
+            || literalType instanceof ShortType
+            || literalType instanceof IntegerType
+            || literalType instanceof LongType
+            || literalType instanceof FloatType
+            || literalType instanceof DoubleType;
+    if (!columnsWidenedFromFloat.contains(column)
+        || !castsImplicitlyToDouble
+        || literal.getValue() == null) {
+      return literal;
+    }
+    double value = ((Number) literal.getValue()).doubleValue();
+    float nearest = (float) value;
+    if (roundUp) {
+      float ceil = nearest < value ? Math.nextUp(nearest) : nearest;
+      return Literal.ofDouble(Math.nextUp(ceil));
+    } else {
+      float floor = nearest > value ? Math.nextDown(nearest) : nearest;
+      return Literal.ofDouble(Math.nextDown(floor));
+    }
+  }
+
+  /** Returns the leaf logical columns with a float -> double type change. */
+  private static Set<Column> getColumnsWidenedFromFloat(StructType schema) {
+    Set<Column> result = new HashSet<>();
+    for (StructField field : schema.fields()) {
+      if (field.getDataType() instanceof StructType) {
+        for (Column child : getColumnsWidenedFromFloat((StructType) field.getDataType())) {
+          result.add(getChildColumn(child, field.getName()));
+        }
+      } else if (field.getTypeChanges().stream()
+          .anyMatch(change -> change.getFrom() instanceof FloatType)) {
+        result.add(new Column(field.getName()));
+      }
+    }
+    return result;
+  }
 
   /**
    * Given a data schema returns the expected schema for a min or max statistics column. This means

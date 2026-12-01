@@ -31,6 +31,7 @@ import java.math.BigDecimal;
 import java.sql.Date;
 import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -260,7 +261,14 @@ public class DefaultJsonRow implements Row {
 
     if (dataType instanceof TimestampNTZType) {
       throwIfTypeMismatch("timestamp_ntz", jsonValue.isTextual(), jsonValue);
-      return DefaultKernelUtils.parseTimestampNTZ(jsonValue.textValue());
+      String text = jsonValue.textValue();
+      if (text.indexOf('T') < 0) {
+        // Stats written before a date -> timestamp_ntz type change hold dates, which widen to
+        // midnight.
+        return DefaultKernelUtils.daysToMicros(
+            InternalUtils.daysSinceEpoch(Date.valueOf(text)), ZoneOffset.UTC);
+      }
+      return DefaultKernelUtils.parseTimestampNTZ(text);
     }
 
     if (dataType instanceof StructType) {

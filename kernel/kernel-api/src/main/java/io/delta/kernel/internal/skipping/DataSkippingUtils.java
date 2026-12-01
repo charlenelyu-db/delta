@@ -323,6 +323,8 @@ public class DataSkippingUtils {
       Literal rightLit,
       Optional<CollationIdentifier> collationIdentifier,
       StatsSchemaHelper schemaHelper) {
+    Literal minLit = schemaHelper.getLiteralForMinComparison(leftCol, rightLit);
+    Literal maxLit = schemaHelper.getLiteralForMaxComparison(leftCol, rightLit);
 
     switch (comparator.toUpperCase(Locale.ROOT)) {
 
@@ -335,12 +337,12 @@ public class DataSkippingUtils {
                 constructBinaryDataSkippingPredicate(
                     "<=",
                     schemaHelper.getMinColumn(leftCol, collationIdentifier),
-                    rightLit,
+                    minLit,
                     collationIdentifier),
                 constructBinaryDataSkippingPredicate(
                     ">=",
                     schemaHelper.getMaxColumn(leftCol, collationIdentifier),
-                    rightLit,
+                    maxLit,
                     collationIdentifier)));
 
         // Match any file whose min is less than the requested upper bound.
@@ -349,7 +351,7 @@ public class DataSkippingUtils {
             constructBinaryDataSkippingPredicate(
                 "<",
                 schemaHelper.getMinColumn(leftCol, collationIdentifier),
-                rightLit,
+                minLit,
                 collationIdentifier));
 
         // Match any file whose min is less than or equal to the requested upper bound
@@ -358,7 +360,7 @@ public class DataSkippingUtils {
             constructBinaryDataSkippingPredicate(
                 "<=",
                 schemaHelper.getMinColumn(leftCol, collationIdentifier),
-                rightLit,
+                minLit,
                 collationIdentifier));
 
         // Match any file whose max is larger than the requested lower bound.
@@ -367,7 +369,7 @@ public class DataSkippingUtils {
             constructBinaryDataSkippingPredicate(
                 ">",
                 schemaHelper.getMaxColumn(leftCol, collationIdentifier),
-                rightLit,
+                maxLit,
                 collationIdentifier));
 
         // Match any file whose max is larger than or equal to the requested lower bound.
@@ -376,7 +378,7 @@ public class DataSkippingUtils {
             constructBinaryDataSkippingPredicate(
                 ">=",
                 schemaHelper.getMaxColumn(leftCol, collationIdentifier),
-                rightLit,
+                maxLit,
                 collationIdentifier));
       case "IS NOT DISTINCT FROM":
         return constructDataSkippingFilter(
@@ -495,12 +497,12 @@ public class DataSkippingUtils {
                       constructBinaryDataSkippingPredicate(
                           "<",
                           schemaHelper.getMinColumn(leftColumn, collationIdentifier),
-                          rightLiteral,
+                          schemaHelper.getLiteralForMinComparison(leftColumn, rightLiteral),
                           collationIdentifier),
                       constructBinaryDataSkippingPredicate(
                           ">",
                           schemaHelper.getMaxColumn(leftColumn, collationIdentifier),
-                          rightLiteral,
+                          schemaHelper.getLiteralForMaxComparison(leftColumn, rightLiteral),
                           collationIdentifier)));
             });
       case "<":
